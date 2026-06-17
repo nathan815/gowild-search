@@ -1,19 +1,50 @@
 /**
- * Frontier Airlines GoWild flight search API client.
+ * Frontier Airlines GoWild flight search.
  *
- * Uses the mobile API at mtier.flyfrontier.com.
- * Flow:
- *   1. POST /registrationssv/RetrieveAnonymousToken (empty body) → bearer token
- *   2. POST /flightavailabilityssv/FlightAvailabilitySimpleSearch → flight data
+ * Approach: load booking.flyfrontier.com/Flight/InternalSelect with Playwright,
+ * extract the window.FlightData JSON embedded in the page (HTML-entity encoded),
+ * parse flights and filter for GoWild-eligible fares.
  *
- * GoWild fares have a base fare of $0.01; the response includes goWildFare,
- * discountDenFare, and standardFare fields per flight.
+ * GoWild seats are identified by:
+ *   flight.isGoWildFareEnabled === true  AND  flight.goWildFare > 0
+ *
+ * GoWild seats typically open around midnight the night before departure.
  */
 
-const BASE_URL = "https://mtier.flyfrontier.com";
-const OCP_KEY = process.env.FRONTIER_OCP_KEY ?? "";
-const USER_AGENT = process.env.FRONTIER_USER_AGENT ?? "NCPAndroid/3.3.0";
-const GOWILD_BASE_FARE = 0.01;
+import { chromium, type Browser, type BrowserContext } from "playwright";
+
+// Shared browser / context for performance (one per process lifetime)
+let _browser: Browser | null = null;
+let _context: BrowserContext | null = null;
+
+async function getContext(): Promise<BrowserContext> {
+  if (_context) return _context;
+  _browser = await chromium.launch({
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+  });
+  _context = await _browser.newContext({
+    ignoreHTTPSErrors: true,
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    locale: "en-US",
+    viewport: { width: 1280, height: 800 },
+  });
+  return _context;
+}
+
+function decodeHtmlEntities(str: string): string {
+  // Strip otpData before decoding — it's a nested JSON string with unescaped inner quotes
+  // that produce invalid JSON once &quot; → " decoding happens. We don't use this field.
+  const stripped = str.replace(/&quot;otpData&quot;:&quot;[\s\S]*?}]&quot;/g, "&quot;otpData&quot;:null");
+  return stripped
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
 
 export interface FlightSegment {
   flightNumber: string;
@@ -32,6 +63,7 @@ export interface GoWildFlight {
   departureTime: string;
   arrivalTime: string;
   durationMinutes: number;
+  durationFormatted: string;
   stops: number;
   segments: FlightSegment[];
   goWildFare: number | null;
@@ -40,250 +72,163 @@ export interface GoWildFlight {
   taxesAndFees: number | null;
   totalGoWild: number | null;
   isGoWild: boolean;
+  goWildSeatsRemaining: string | null;
+  standardSeatsRemaining: string | null;
+}
+
+interface RawLeg {
+  departureStation: string;
+  arrivalStation: string;
+  departureDate: string;
+  arrivalDate: string;
+  flightNumber: number | string;
+  carrierCode: string;
+  flightTime?: string;
 }
 
 interface RawFlight {
-  flightDesignator?: string;
-  designator?: string;
-  identifier?: string;
-  std?: string;
-  sta?: string;
-  schedDepartureLocalDatetime?: string;
-  schedArrivalLocalDatetime?: string;
-  departureTime?: string;
-  arrivalTime?: string;
-  duration?: number;
-  durationMinutes?: number;
-  stops?: number;
-  numberOfStops?: number;
-  segments?: RawSegment[];
-  legs?: RawSegment[];
-  fares?: RawFare[];
-  fareTypes?: RawFare[];
-  goWildFare?: number;
-  discountDenFare?: number;
+  legs: RawLeg[];
+  duration?: string;
+  durationFormatted?: string;
+  stopCount?: number;
+  stops?: number | null;
   standardFare?: number;
-  taxesAndFees?: number;
-  fees?: number;
+  discountDenFare?: number;
+  goWildFare?: number;
+  milesFare?: number;
+  isGoWildFareEnabled?: boolean;
+  goWildFareKey?: string;
+  goWildFareSeatsRemaining?: string | null;
+  standardFareSeatsRemaining?: string | null;
+  discountDenFareSeatsRemaining?: string | null;
 }
 
-interface RawSegment {
-  flightNumber?: string;
-  identifier?: string;
-  origin?: string;
-  departure?: string;
-  destination?: string;
-  arrival?: string;
-  departureTime?: string;
-  std?: string;
-  arrivalTime?: string;
-  sta?: string;
-  carrier?: string;
-  airline?: string;
+interface RawJourney {
+  isReturnTrip: boolean;
+  ribbon: unknown;
+  flights: RawFlight[];
 }
 
-interface RawFare {
-  fareType?: string;
-  name?: string;
-  amount?: number;
-  price?: number;
-  basePrice?: number;
-  taxesAndFees?: number;
+interface RawFlightData {
+  calendarLink?: string;
+  journeys?: RawJourney[];
 }
 
-interface AnonymousTokenResponse {
-  token?: string;
-  access_token?: string;
-  authToken?: string;
-}
-
-interface SearchResponse {
-  dateGroups?: RawDateGroup[];
-  flightGroups?: RawDateGroup[];
-  data?: RawDateGroup[];
-}
-
-interface RawDateGroup {
-  date?: string;
-  flights?: RawFlight[];
-  flightOptions?: RawFlight[];
-}
-
-let cachedToken: string | null = null;
-let tokenExpiry = 0;
-
-async function getAnonymousToken(): Promise<string> {
-  if (cachedToken && Date.now() < tokenExpiry) return cachedToken;
-
-  const res = await fetch(`${BASE_URL}/registrationssv/RetrieveAnonymousToken`, {
-    method: "POST",
-    headers: {
-      "ocp-apim-subscription-key": OCP_KEY,
-      "user-agent": USER_AGENT,
-      "accept-encoding": "gzip",
-      "content-type": "application/json",
-    },
-    body: null,
-  });
-
-  if (!res.ok) {
-    throw new Error(`Failed to get anonymous token: ${res.status}`);
-  }
-
-  const data: AnonymousTokenResponse = await res.json();
-  const token = data.token ?? data.access_token ?? data.authToken ?? "";
-  if (!token) throw new Error("Empty token in auth response");
-
-  cachedToken = token;
-  tokenExpiry = Date.now() + 25 * 60 * 1000; // 25 minutes
-  return token;
-}
-
-function parseDuration(raw: RawFlight): number {
-  if (raw.durationMinutes) return raw.durationMinutes;
-  if (raw.duration) return raw.duration;
-  const dep = raw.std ?? raw.schedDepartureLocalDatetime ?? raw.departureTime ?? "";
-  const arr = raw.sta ?? raw.schedArrivalLocalDatetime ?? raw.arrivalTime ?? "";
-  if (dep && arr) {
-    const diff = new Date(arr).getTime() - new Date(dep).getTime();
-    return Math.round(diff / 60000);
-  }
+function parseDurationMinutes(duration: string | undefined): number {
+  if (!duration) return 0;
+  const m = duration.match(/(\d+)\s*hrs?\s*(\d+)\s*min/i) ?? duration.match(/(\d+):(\d+)/);
+  if (m) return parseInt(m[1]) * 60 + parseInt(m[2]);
   return 0;
 }
 
-function parseSegments(raw: RawFlight, origin: string, destination: string): FlightSegment[] {
-  const items = raw.segments ?? raw.legs ?? [];
-  if (items.length > 0) {
-    return items.map((s) => ({
-      flightNumber: s.flightNumber ?? s.identifier ?? "",
-      origin: s.origin ?? s.departure ?? "",
-      destination: s.destination ?? s.arrival ?? "",
-      departureTime: s.departureTime ?? s.std ?? "",
-      arrivalTime: s.arrivalTime ?? s.sta ?? "",
-      carrier: s.carrier ?? s.airline ?? "F9",
-    }));
-  }
-  return [
-    {
-      flightNumber: raw.flightDesignator ?? raw.designator ?? raw.identifier ?? "",
-      origin,
-      destination,
-      departureTime: raw.std ?? raw.schedDepartureLocalDatetime ?? raw.departureTime ?? "",
-      arrivalTime: raw.sta ?? raw.schedArrivalLocalDatetime ?? raw.arrivalTime ?? "",
-      carrier: "F9",
-    },
-  ];
-}
+function parseFlight(raw: RawFlight, date: string): GoWildFlight {
+  const firstLeg = raw.legs?.[0];
+  const lastLeg = raw.legs?.[raw.legs.length - 1] ?? firstLeg;
 
-function parseFlight(raw: RawFlight, origin: string, destination: string, date: string): GoWildFlight {
-  const depTime = raw.std ?? raw.schedDepartureLocalDatetime ?? raw.departureTime ?? "";
-  const arrTime = raw.sta ?? raw.schedArrivalLocalDatetime ?? raw.arrivalTime ?? "";
-  const flightNum = raw.flightDesignator ?? raw.designator ?? raw.identifier ?? "";
+  const origin = firstLeg?.departureStation ?? "";
+  const destination = lastLeg?.arrivalStation ?? "";
+  const depTime = firstLeg?.departureDate ?? "";
+  const arrTime = lastLeg?.arrivalDate ?? "";
+  const flightNum = String(firstLeg?.flightNumber ?? "");
+  const allFlightNums = (raw.legs ?? []).map((l) => l.flightNumber).join("+");
 
-  // Resolve fares from either top-level fields or nested fares array
-  let goWildFare: number | null = raw.goWildFare ?? null;
-  let discountDenFare: number | null = raw.discountDenFare ?? null;
-  let standardFare: number | null = raw.standardFare ?? null;
-  let taxesAndFees: number | null = raw.taxesAndFees ?? raw.fees ?? null;
+  const segments: FlightSegment[] = (raw.legs ?? []).map((leg) => ({
+    flightNumber: `F9${leg.flightNumber}`,
+    origin: leg.departureStation,
+    destination: leg.arrivalStation,
+    departureTime: leg.departureDate,
+    arrivalTime: leg.arrivalDate,
+    carrier: leg.carrierCode ?? "F9",
+  }));
 
-  if (!goWildFare && raw.fares) {
-    for (const f of raw.fares) {
-      const name = (f.fareType ?? f.name ?? "").toLowerCase();
-      const amt = f.amount ?? f.price ?? f.basePrice ?? 0;
-      if (name.includes("gowild") || name.includes("go wild") || name.includes("wild")) {
-        goWildFare = amt;
-        if (f.taxesAndFees) taxesAndFees = f.taxesAndFees;
-      } else if (name.includes("discount") || name.includes("den")) {
-        discountDenFare = amt;
-      } else if (name.includes("standard")) {
-        standardFare = amt;
-      }
-    }
-  }
+  const isGoWild =
+    raw.isGoWildFareEnabled === true &&
+    raw.goWildFare != null &&
+    raw.goWildFare > 0 &&
+    (raw.goWildFareKey ?? "") !== "";
 
-  const isGoWild = goWildFare !== null && goWildFare <= GOWILD_BASE_FARE + 0.001;
-  const totalGoWild = isGoWild && taxesAndFees != null ? taxesAndFees : null;
+  const goWildFare = isGoWild ? raw.goWildFare! : null;
+
+  // GoWild total = taxes + fees only (base fare is $0.01)
+  // The page doesn't expose taxes directly, but goWildFare IS the total (base + taxes)
+  // since the Frontier site shows it as a single number
+  const totalGoWild = isGoWild ? goWildFare : null;
 
   return {
-    flightKey: `${origin}-${destination}-${date}-${flightNum}`,
+    flightKey: `${origin}-${destination}-${date}-${allFlightNums}`,
     origin,
     destination,
     departureDate: date,
     departureTime: depTime,
     arrivalTime: arrTime,
-    durationMinutes: parseDuration(raw),
-    stops: raw.stops ?? raw.numberOfStops ?? Math.max(0, (raw.segments ?? raw.legs ?? []).length - 1),
-    segments: parseSegments(raw, origin, destination),
+    durationMinutes: parseDurationMinutes(raw.duration ?? raw.durationFormatted),
+    durationFormatted: raw.durationFormatted ?? raw.duration ?? "",
+    stops: raw.stopCount ?? (typeof raw.stops === "number" ? raw.stops : 0),
+    segments,
     goWildFare,
-    discountDenFare,
-    standardFare,
-    taxesAndFees,
+    discountDenFare: raw.discountDenFare ?? null,
+    standardFare: raw.standardFare ?? null,
+    taxesAndFees: null,
     totalGoWild,
     isGoWild,
+    goWildSeatsRemaining: raw.goWildFareSeatsRemaining ?? null,
+    standardSeatsRemaining:
+      raw.standardFareSeatsRemaining ?? raw.discountDenFareSeatsRemaining ?? null,
   };
 }
 
 export async function searchFlights(
   origin: string,
   destination: string,
-  beginDate: string,
-  endDate?: string,
+  date: string,
+  _endDate?: string,
   adults = 1
 ): Promise<GoWildFlight[]> {
-  const token = await getAnonymousToken();
+  const url = `https://booking.flyfrontier.com/Flight/InternalSelect?o1=${origin}&d1=${destination}&dd1=${date}&ADT=${adults}&CHD=0&INF=0&mon=true&promo=&wp=false`;
 
-  const payload = {
-    roleCode: "MOBA",
-    origin,
-    destination,
-    beginDate,
-    endDate: endDate ?? beginDate,
-    adultCount: adults,
-    childCount: 0,
-    infantCount: 0,
-    currencyCode: "USD",
-    tripType: "OneWay",
-  };
+  const context = await getContext();
+  const page = await context.newPage();
 
-  const res = await fetch(`${BASE_URL}/flightavailabilityssv/FlightAvailabilitySimpleSearch`, {
-    method: "POST",
-    headers: {
-      "ocp-apim-subscription-key": OCP_KEY,
-      "user-agent": USER_AGENT,
-      "accept-encoding": "gzip",
-      "content-type": "application/json",
-      frontiertoken: token,
-    },
-    body: JSON.stringify(payload),
-  });
+  try {
+    await page.goto(url, { waitUntil: "networkidle", timeout: 30000 });
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Flight search failed: ${res.status} ${body.slice(0, 200)}`);
-  }
+    // Extract window.FlightData — it's an HTML-entity-encoded JSON string
+    const raw = await page.evaluate(() => {
+      return (window as unknown as { FlightData?: string }).FlightData ?? null;
+    });
 
-  const data: SearchResponse = await res.json();
-  const groups = data.dateGroups ?? data.flightGroups ?? data.data ?? [];
-  const flights: GoWildFlight[] = [];
-
-  for (const group of groups) {
-    const date = group.date ?? beginDate;
-    const rawFlights = group.flights ?? group.flightOptions ?? [];
-    for (const raw of rawFlights) {
-      flights.push(parseFlight(raw, origin, destination, date));
+    if (!raw) {
+      throw new Error("FlightData not found on page — Frontier may have changed its page structure");
     }
-  }
 
-  return flights;
+    const decoded = typeof raw === "string" ? decodeHtmlEntities(raw) : null;
+    if (!decoded) {
+      throw new Error("FlightData was not a string");
+    }
+
+    const data: RawFlightData = JSON.parse(decoded);
+    const flights: GoWildFlight[] = [];
+
+    for (const journey of data.journeys ?? []) {
+      if (journey.isReturnTrip) continue;
+      for (const rawFlight of journey.flights ?? []) {
+        flights.push(parseFlight(rawFlight, date));
+      }
+    }
+
+    return flights;
+  } finally {
+    await page.close();
+  }
 }
 
 export async function searchGoWildOnly(
   origin: string,
   destination: string,
-  beginDate: string,
+  date: string,
   endDate?: string,
   adults = 1
 ): Promise<GoWildFlight[]> {
-  const all = await searchFlights(origin, destination, beginDate, endDate, adults);
+  const all = await searchFlights(origin, destination, date, endDate, adults);
   return all.filter((f) => f.isGoWild);
 }
